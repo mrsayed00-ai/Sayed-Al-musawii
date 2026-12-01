@@ -10,6 +10,8 @@ camera's time base (master time - offset) and feed plan_camera.py:
     --speech-mask <prefix>_floor.npz   (audience may be talking)
     --baseline-mask <prefix>_stage.npz (audience should be quiet: per-seat baseline)
 
+and <prefix>_stage_own.npz, the stage-talk mask in the stage camera's time (its --speech-mask).
+
     python floor_masks.py cam_stage.npz --offset 10.073 -o floor
 """
 from __future__ import annotations
@@ -61,6 +63,9 @@ def main():
     for name, v in (("floor", floor), ("stage", stage)):
         np.savez(f"{a.prefix}_{name}.npz", t=tb, v=v.astype(np.uint8))
         print(f"{name}: {v.mean() * 100:.0f}% of the stage plan's time")
+    # the same stage-talk mask in the stage camera's own time: re-plan the stage with
+    # --speech-mask so it holds the wide/two-shot while the floor talks
+    np.savez(f"{a.prefix}_stage_own.npz", t=t, v=stage.astype(np.uint8))
 
 
 if __name__ == "__main__":

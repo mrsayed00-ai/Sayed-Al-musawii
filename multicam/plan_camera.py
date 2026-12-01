@@ -101,14 +101,49 @@ def link_tracks(people, max_jump, memory):
     return nxt
 
 
-def talk_scores(people, ntracks, n, win, spatial_baseline=False, cell=80, baseline_mask=None, mic_only=False):
-    for ps in people:
+def mouth_motion(people, ntracks, n, win):
+    """Per track and sample: spread (std) of mouth openness over a `win`-sample window. Talking makes
+    the mouth open and close all the time; a smile, a laugh held, or a hand at the chin does not."""
+    m = np.full((ntracks, n), np.nan)
+    for i, ps in enumerate(people):
         for p in ps:
+            m[p["tid"], i] = p["mouth"]
+    out = np.full((ntracks, n), np.nan)
+    h = max(1, win // 2)
+    for tid in range(ntracks):
+        row = m[tid]
+        if np.all(np.isnan(row)):
+            continue
+        for i in range(n):
+            seg = row[max(0, i - h): i + h]
+            seg = seg[~np.isnan(seg)]
+            if len(seg) >= 3:
+                out[tid, i] = seg.std()
+    return out
+
+
+def talk_scores(people, ntracks, n, win, spatial_baseline=False, cell=80, baseline_mask=None, cue="both",
+                motion_win=8):
+    """cue: "both" = open mouth or raised mic; "mic" = raised handheld mic only; "motion" = mouth
+    moving (where the face is seen), raised mic only where it is not; "mic+motion" = a raised mic
+    and a moving mouth (a panel where every answer goes through a handheld mic)."""
+    motion = mouth_motion(people, ntracks, n, motion_win) if cue in ("motion", "mic+motion") else None
+    for i, ps in enumerate(people):
+        for p in ps:
+            mic = 0.9 * np.clip((0.85 - p["hm"]) / 0.4, 0, 1) if not np.isnan(p["hm"]) else np.nan
+            if motion is not None:
+                sd = motion[p["tid"], i]
+                mo = float(np.clip((sd - 0.003) / 0.006, 0, 1)) if not np.isnan(sd) else np.nan
+                if cue == "motion":
+                    p["cue"] = mo if not np.isnan(mo) else mic
+                else:  # a raised mic and a moving mouth (the mic often hides the mouth: then the mic alone)
+                    p["cue"] = mic if np.isnan(mo) else (min(mo, mic) if not np.isnan(mic) else np.nan)
+                continue
             cues = []
-            if not mic_only and not np.isnan(p["mouth"]):
+            if cue == "both" and not np.isnan(p["mouth"]):
                 cues.append(np.clip((p["mouth"] - 0.015) / 0.035, 0, 1))
-            if not np.isnan(p["hm"]):
-                cues.append(0.9 * np.clip((0.85 - p["hm"]) / 0.4, 0, 1))
+            if not np.isnan(mic):
+                cues.append(mic)
             p["cue"] = max(cues) if cues else np.nan
     if spatial_baseline:
         # a seat's usual cue level (e.g. someone resting a hand on the chin all along) is not talking
@@ -484,8 +519,10 @@ def main():
                                          "source pixels): who talks when, checked by eye; x null = stay wide")
     ap.add_argument("--voice-split", metavar="PREFIX",
                     help="per-run mode: voice_masks.py output; split runs where the voice pitch changes")
-    ap.add_argument("--mic-only", action="store_true",
-                    help="talking cue from a raised handheld mic only (ignore mouth movement: smiles, laughs)")
+    ap.add_argument("--cue", choices=["both", "mic", "motion", "mic+motion"], default="both",
+                    help="talking cue: open mouth or raised mic (both); raised handheld mic only (mic); mouth "
+                         "moving, mic only where no face is seen (motion: ignores smiles and a hand at the chin); "
+                         "raised mic and moving mouth (mic+motion: a panel answering into handheld mics)")
     ap.add_argument("--reaction", type=float, default=0.3, help="operator reaction delay (s)")
     ap.add_argument("--move-min", type=float, default=1.0)
     ap.add_argument("--move-max", type=float, default=2.2)
@@ -529,7 +566,7 @@ def main():
     scores = talk_scores(people, ntr, len(t), win=max(1, int(1.5 / sample_dt)),
                          spatial_baseline=a.spatial_baseline,
                          baseline_mask=mask(a.baseline_mask) if a.baseline_mask else None,
-                         mic_only=a.mic_only)
+                         cue=a.cue)
     speech = mask(a.speech_mask) if a.speech_mask else speech_activity(a.audio, t)
     if a.per_run:
         subj = subjects_per_run(people, scores, speech, t, a.min_evidence, next_id=ntr, run_gap=a.run_gap,

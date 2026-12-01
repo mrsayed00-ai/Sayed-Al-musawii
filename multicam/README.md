@@ -38,7 +38,7 @@ Audience camera (wide shot of a seated audience):
 python make_gamma_lut.py -o bright.cube --gamma 1.8
 python analyze_speakers.py c0386.mp4 --models models -o spk_sony.npz --fps 2 --det-every 1 \
     --det-width 960 --tiles 3x2 --min-person-h 0.06 --max-persons 24 --no-face --lut bright.cube
-python plan_camera.py spk_stage.npz --audio stage.wav --mic-only -o cam_stage.npz   # stage first
+python plan_camera.py spk_stage.npz --audio stage.wav --cue mic+motion -o cam_stage.npz
 python floor_masks.py cam_stage.npz --offset 10.073 -o floor
 python plan_camera.py spk_sony.npz --audio c0386.mp4 -o cam_sony.npz --per-run --prior-mode tiebreak \
     --speech-mask floor_floor.npz --spatial-baseline --baseline-mask floor_stage.npz \
