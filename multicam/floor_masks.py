@@ -42,6 +42,25 @@ def smooth_runs(v, close, drop):
     return v
 
 
+def runs_of(v):
+    i = np.flatnonzero(np.diff(np.r_[0, v.astype(np.int8), 0]))
+    return list(zip(i[::2], i[1::2]))
+
+
+def drop_isolated(v, long_len, near):
+    """Drop runs shorter than `long_len` samples that are more than `near` samples away from
+    any run at least that long: a lone blip at a hand-off on stage, not a question."""
+    v = v.copy()
+    runs = runs_of(v)
+    anchors = [(p, q) for p, q in runs if q - p >= long_len]
+    for p, q in runs:
+        if q - p >= long_len:
+            continue
+        if not any(p - near <= aq and q + near >= ap for ap, aq in anchors):
+            v[p:q] = False
+    return v
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("stage_plan", help=".npz from plan_camera.py for the stage camera")
@@ -50,6 +69,9 @@ def main():
     ap.add_argument("--talk", type=float, default=0.6, help="stage talk score above which the stage is talking")
     ap.add_argument("--close", type=float, default=2.0, help="seconds of gap to close inside a run")
     ap.add_argument("--min-run", type=float, default=2.0, help="shortest floor run kept (s)")
+    ap.add_argument("--isolated", type=float, default=5.0,
+                    help="floor runs shorter than this (s) are kept only near a longer one")
+    ap.add_argument("--near", type=float, default=4.0, help="how near (s), for --isolated")
     ap.add_argument("-o", "--prefix", required=True)
     a = ap.parse_args()
 
@@ -58,6 +80,7 @@ def main():
     dt = float(t[1] - t[0])
     quiet = (score < a.quiet) | (A["subject"] < 0) & (score < a.talk)
     floor = smooth_runs(speech & quiet, int(a.close / dt), int(a.min_run / dt))
+    floor = drop_isolated(floor, int(a.isolated / dt), int(a.near / dt))
     stage = speech & (score >= a.talk) & ~floor
     tb = t - a.offset
     for name, v in (("floor", floor), ("stage", stage)):
