@@ -5,7 +5,10 @@ Camera A is the stage (speakers), camera B the audience. Rules:
   * B when someone in the audience is talking into a mic (B planner has a single
     subject) while nobody on stage is clearly talking: the B virtual camera then
     follows that audience member;
-  * short B audience cutaways during long A stretches, placed at pauses;
+  * B also whenever --floor-mask (floor_masks.py) says the floor is talking, even if
+    the B planner could not single out the talker (B then holds its wide);
+  * short B audience cutaways during long A stretches, placed at pauses, and short
+    A reaction shots (the stage listening) during long B stretches;
   * no shot shorter than --min-shot; cuts land on the frame grid.
 
 Times in the EDL are master (camera A) seconds. B time = master - offset.
@@ -59,6 +62,10 @@ def main():
     ap.add_argument("--cutaway-every", type=float, default=55.0, help="0 disables audience cutaways")
     ap.add_argument("--cutaway-len", type=float, default=3.5)
     ap.add_argument("--min-shot", type=float, default=2.5)
+    ap.add_argument("--floor-mask", help=".npz (t in camera B time, v) from floor_masks.py: the floor is talking")
+    ap.add_argument("--reaction-every", type=float, default=0.0,
+                    help="stage reaction shot every N s of a long audience shot (0 disables)")
+    ap.add_argument("--reaction-len", type=float, default=3.5)
     ap.add_argument("-o", "--output", required=True)
     a = ap.parse_args()
 
@@ -82,6 +89,9 @@ def main():
 
     stage_quiet = (a_talk < a.stage_quiet) | (a_subj < 0)
     want_b = (b_subj >= 0) & stage_quiet & b_ok
+    if a.floor_mask:
+        fm = np.load(a.floor_mask)
+        want_b |= (np.interp(b_time, fm["t"], fm["v"].astype(float), left=0, right=0) > 0.5) & b_ok
     want_b = close_gaps(want_b, int(1.5 / STEP))
     for r0, r1 in runs(want_b):
         if (r1 - r0) * STEP < a.audience_min:
@@ -115,6 +125,26 @@ def main():
                 if b_ok[p:q].all():
                     src[p:q] = "B"
                     reason[p:q] = "audience cutaway"
+
+    # stage reaction shots (the panel listening) inside long audience shots: one covering the audience
+    # camera's move from one talker to the next, others spread evenly within each talker's stretch
+    if a.reaction_every > 0:
+        for r0, r1 in runs(src == "B"):
+            # talker-to-talker changes (a push-in from the wide needs no cover)
+            cuts = [r0] + [i for i in range(r0 + 1, r1)
+                           if b_subj[i] != b_subj[i - 1] and b_subj[i] >= 0 and b_subj[i - 1] >= 0] + [r1]
+            points = []
+            for c0, c1 in zip(cuts[:-1], cuts[1:]):
+                if c0 > r0:
+                    points.append(c0 - int(0.5 / STEP))
+                m = int((c1 - c0) * STEP // a.reaction_every)
+                points += [c0 + int(j * (c1 - c0) / (m + 1)) for j in range(1, m + 1)]
+            for p in points:
+                lo = max(p, r0 + int(6.0 / STEP))
+                hi = min(r1 - int(6.0 / STEP), lo + int(a.reaction_len / STEP))
+                if hi - lo >= int(a.min_shot / STEP):
+                    src[lo:hi] = "A"
+                    reason[lo:hi] = "stage reaction"
 
     # merge too-short shots into their neighbours
     changed = True

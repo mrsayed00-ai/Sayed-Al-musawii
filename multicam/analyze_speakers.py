@@ -114,6 +114,8 @@ def main():
     ap.add_argument("--det-width", type=int, default=960)
     ap.add_argument("--min-person-h", type=float, default=0.22, help="ignore persons shorter than this (frame fraction)")
     ap.add_argument("--max-persons", type=int, default=6)
+    ap.add_argument("--tiles", default="1x1", help="detect on COLSxROWS overlapping tiles (small, seated "
+                                                  "audience members), e.g. 3x2")
     ap.add_argument("--no-face", action="store_true", help="skip FaceLandmarker (faces too small, e.g. audience)")
     ap.add_argument("--start", type=float, default=0)
     ap.add_argument("--duration", type=float, default=0)
@@ -124,7 +126,8 @@ def main():
     det = vision.ObjectDetector.create_from_options(vision.ObjectDetectorOptions(
         base_options=BaseOptions(model_asset_path=os.path.join(a.models, "efficientdet_lite2.tflite")),
         running_mode=vision.RunningMode.IMAGE, score_threshold=0.35, category_allowlist=["person"],
-        max_results=10))
+        max_results=25))
+    cols, rows = (int(v) for v in a.tiles.lower().split("x"))
     face = vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
         base_options=BaseOptions(model_asset_path=os.path.join(a.models, "face_landmarker.task")),
         running_mode=vision.RunningMode.IMAGE, num_faces=1, output_face_blendshapes=True,
@@ -175,6 +178,39 @@ def main():
         ch, cw = crop.shape[:2]
         return np.array([(p.x * cw + X0, p.y * ch + Y0, p.visibility) for p in r.pose_landmarks[0]])
 
+    def detect_tiled(frame, cols, rows, overlap=0.2):
+        """Person boxes (frame pixels) with scores, detecting on overlapping tiles and merging (NMS)."""
+        tw, th = W / (cols - (cols - 1) * overlap), H / (rows - (rows - 1) * overlap)
+        out = []
+        for r in range(rows):
+            for c in range(cols):
+                X0 = int(c * (W - tw) / max(1, cols - 1)) if cols > 1 else 0
+                Y0 = int(r * (H - th) / max(1, rows - 1)) if rows > 1 else 0
+                tile = frame[Y0:Y0 + int(th), X0:X0 + int(tw)]
+                dw = min(a.det_width, tile.shape[1])
+                small = cv2.resize(tile, (dw, int(tile.shape[0] * dw / tile.shape[1])), interpolation=cv2.INTER_AREA)
+                res = det.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(small)))
+                s = tile.shape[1] / dw
+                for d in res.detections:
+                    bb = d.bounding_box
+                    x0, y0 = X0 + bb.origin_x * s, Y0 + bb.origin_y * s
+                    out.append(((x0, y0, x0 + bb.width * s, y0 + bb.height * s), d.categories[0].score))
+        out.sort(key=lambda bs: -bs[1])
+        keep = []
+        for b, sc in out:
+            ok = True
+            for kb, _ in keep:
+                ix = max(0.0, min(b[2], kb[2]) - max(b[0], kb[0]))
+                iy = max(0.0, min(b[3], kb[3]) - max(b[1], kb[1]))
+                inter = ix * iy
+                small_area = min((b[2] - b[0]) * (b[3] - b[1]), (kb[2] - kb[0]) * (kb[3] - kb[1]))
+                if inter > 0.6 * small_area:  # same person seen in two tiles (or a part of one)
+                    ok = False
+                    break
+            if ok:
+                keep.append((b, sc))
+        return keep
+
     tracker = Tracker(max_jump=0.12 * W)
     heads = {}  # track id -> (cx, cy, face_h, t_seen)
     times, boxes_out, pose_out, face_out, mouth_out, jaw_out = [], [], [], [], [], []
@@ -188,16 +224,7 @@ def main():
 
     for k, (t, frame) in enumerate(frame_reader(a.video, a.fps, W, H, a.lut, a.start, a.duration)):
         if k % a.det_every == 0:
-            small = cv2.resize(frame, (a.det_width, int(H * a.det_width / W)), interpolation=cv2.INTER_AREA)
-            res = det.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(small)))
-            s = W / a.det_width
-            raw = []
-            for d in res.detections:
-                bb = d.bounding_box
-                x0, y0 = bb.origin_x * s, bb.origin_y * s
-                x1, y1 = x0 + bb.width * s, y0 + bb.height * s
-                if (y1 - y0) / H >= a.min_person_h:
-                    raw.append((x0, y0, x1, y1))
+            raw = [b for b, _ in detect_tiled(frame, cols, rows) if (b[3] - b[1]) / H >= a.min_person_h]
             persons = tracker.update(t, raw)
 
         bx = np.full((MAX_PERSONS, 5), np.nan)       # track id, x0, y0, x1, y1

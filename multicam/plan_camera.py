@@ -101,11 +101,11 @@ def link_tracks(people, max_jump, memory):
     return nxt
 
 
-def talk_scores(people, ntracks, n, win, spatial_baseline=False, cell=80, baseline_mask=None):
+def talk_scores(people, ntracks, n, win, spatial_baseline=False, cell=80, baseline_mask=None, mic_only=False):
     for ps in people:
         for p in ps:
             cues = []
-            if not np.isnan(p["mouth"]):
+            if not mic_only and not np.isnan(p["mouth"]):
                 cues.append(np.clip((p["mouth"] - 0.015) / 0.035, 0, 1))
             if not np.isnan(p["hm"]):
                 cues.append(0.9 * np.clip((0.85 - p["hm"]) / 0.4, 0, 1))
@@ -211,7 +211,55 @@ def choose_subjects(people, scores, speech, t, confirm, group_after, min_single,
     return subj
 
 
-def subjects_per_run(people, scores, speech, t, min_evidence, next_id, cell=120, reach=160, run_gap=6.0):
+def run_evidence(people, scores, r0, r1, dt, cell):
+    """Talking evidence (score x seconds) per seat cell over one run, shared with neighbouring cells
+    (one talker's detections straddle cells), and the head positions seen in each cell."""
+    from collections import defaultdict
+    acc, pos = defaultdict(float), defaultdict(list)
+    for k in range(r0, r1):
+        for p in people[k]:
+            sc = scores[p["tid"], k]
+            if np.isnan(sc):
+                continue
+            key = (int(p["hx"] // cell), int(p["hy"] // cell))
+            acc[key] += sc * dt
+            pos[key].append((p["hx"], p["hy"]))
+    acc = {k: v + 0.5 * sum(acc.get((k[0] + dx, k[1] + dy), 0.0)
+                            for dx in (-1, 0, 1) for dy in (-1, 0, 1) if dx or dy)
+           for k, v in acc.items()}
+    return r0, r1, acc, pos
+
+
+def split_by_voice(r0, r1, lab, dt, min_len=6.0):
+    """Split one speech run where the voice changes (lab: 0 unknown, 1 low, 2 high pitch), so two
+    questions asked back to back by different people become two runs."""
+    segs, cur, s0, last = [], None, None, None
+    for k in range(r0, r1):
+        if lab[k] == 0:
+            continue
+        if cur is None:
+            cur, s0 = lab[k], k
+        elif lab[k] != cur:
+            segs.append((s0, last + 1, cur))
+            cur, s0 = lab[k], k
+        last = k
+    if cur is not None:
+        segs.append((s0, last + 1, cur))
+    merged = []
+    for a, b, v in segs:
+        if (b - a) * dt < min_len:
+            continue
+        if merged and merged[-1][2] == v:
+            merged[-1] = (merged[-1][0], b, v)
+        else:
+            merged.append((a, b, v))
+    cuts = [(x[1] + y[0]) // 2 for x, y in zip(merged[:-1], merged[1:])]
+    bounds = [r0] + cuts + [r1]
+    return list(zip(bounds[:-1], bounds[1:]))
+
+
+def subjects_per_run(people, scores, speech, t, min_evidence, next_id, cell=120, reach=160, run_gap=6.0,
+                     override_rate=0.1, voice=None, prior_mode="override", hints=None):
     """One subject per continuous speech run: the seat with the most talking evidence over
     the whole run (e.g. one audience question = one person), followed for all of it."""
     from collections import defaultdict
@@ -233,16 +281,9 @@ def subjects_per_run(people, scores, speech, t, min_evidence, next_id, cell=120,
         r0 = i
         while i < n and speech[i]:
             i += 1
-        acc, pos = defaultdict(float), defaultdict(list)
-        for k in range(r0, i):
-            for p in people[k]:
-                sc = scores[p["tid"], k]
-                if np.isnan(sc):
-                    continue
-                key = (int(p["hx"] // cell), int(p["hy"] // cell))
-                acc[key] += sc * dt
-                pos[key].append((p["hx"], p["hy"]))
-        run_list.append((r0, i, acc, pos))
+        parts = split_by_voice(r0, i, voice, dt) if voice is not None else [(r0, i)]
+        for r0, r1 in parts:
+            run_list.append(run_evidence(people, scores, r0, r1, dt, cell))
     # prior: where talking evidence piles up over all runs (questions tend to come from the same seats)
     total, allpos = defaultdict(float), defaultdict(list)
     for _, _, acc, pos in run_list:
@@ -251,21 +292,39 @@ def subjects_per_run(people, scores, speech, t, min_evidence, next_id, cell=120,
             allpos[k] += pos[k]
     prior = max(total, key=total.get) if total else None
     for r0, r1, acc, pos in run_list:
-        if not acc:
+        ta, tb = float(t[r0]), float(t[r1 - 1]) + dt
+        hint = next((h for h in hints or [] if min(h["end"], tb) - max(h["start"], ta) > 0.5 * (tb - ta)), None)
+        if hint is not None:
+            # an operator's note says who talks here
+            if hint.get("x") is None:
+                continue  # nobody to single out: stay wide
+            cx, cy = float(hint["x"]), float(hint["y"])
+        else:
+            cx = cy = None
+        if cx is None and not acc:
             continue
-        key = max(acc, key=acc.get)
-        if prior is not None and key != prior:
-            run_s = (r1 - r0) * dt
-            strong = acc[key] >= max(3.0, 3.0 * acc.get(prior, 0.0)) and acc[key] / max(run_s, 1e-6) >= 0.1
+        key = max(acc, key=acc.get) if acc else None
+        run_s = (r1 - r0) * dt
+        if cx is not None:
+            pass
+        elif prior_mode == "tiebreak":
+            # the usual seat only wins a near tie; too little evidence -> stay wide
+            if prior is not None and key != prior and 0 < acc[key] <= 2.0 * acc.get(prior, 0.0):
+                key = prior
+            if acc[key] < min_evidence or acc[key] / max(run_s, 1e-6) < override_rate:
+                continue
+        elif prior is not None and key != prior:
+            strong = acc[key] >= max(3.0, 3.0 * acc.get(prior, 0.0)) and acc[key] / max(run_s, 1e-6) >= override_rate
             if not strong and total[prior] >= min_evidence:
                 key = prior
         elif acc[key] < min_evidence and (prior is None or total[prior] < 3 * min_evidence):
             continue
-        cx, cy = np.median(np.array(pos[key] or allpos[key]), axis=0)
+        if cx is None:
+            cx, cy = np.median(np.array(pos[key] or allpos[key]), axis=0)
         sid = next_id
         next_id += 1
         for k in range(r0, r1):
-            near = [p for p in people[k] if np.hypot(p["hx"] - cx, p["hy"] - cy) < reach]
+            near = [p for p in people[k] if np.hypot(p["hx"] - cx, p["hy"] - cy) < (90 if hint else reach)]
             if near:
                 best = min(near, key=lambda p: np.hypot(p["hx"] - cx, p["hy"] - cy))
                 best["tid"] = sid
@@ -416,6 +475,17 @@ def main():
                     help="per-run mode: talking evidence (score x seconds) needed to follow someone")
     ap.add_argument("--hold-in-speech", type=float,
                     help="while speech continues, keep the current speaker this long without a fresh cue")
+    ap.add_argument("--override-rate", type=float, default=0.1,
+                    help="per-run mode: evidence per second a run needs to pick a seat other than the usual one")
+    ap.add_argument("--prior-mode", choices=["override", "tiebreak"], default="override",
+                    help="per-run mode: the seat that talks most overall either overrides weak runs, or only "
+                         "breaks near ties (weak runs then stay wide)")
+    ap.add_argument("--seat-hints", help="per-run mode: JSON list of {start, end, x, y} (this camera's time, "
+                                         "source pixels): who talks when, checked by eye; x null = stay wide")
+    ap.add_argument("--voice-split", metavar="PREFIX",
+                    help="per-run mode: voice_masks.py output; split runs where the voice pitch changes")
+    ap.add_argument("--mic-only", action="store_true",
+                    help="talking cue from a raised handheld mic only (ignore mouth movement: smiles, laughs)")
     ap.add_argument("--reaction", type=float, default=0.3, help="operator reaction delay (s)")
     ap.add_argument("--move-min", type=float, default=1.0)
     ap.add_argument("--move-max", type=float, default=2.2)
@@ -444,16 +514,28 @@ def main():
     sample_dt = float(t[1] - t[0])
     fill_gaps(people, t, max_gap=2.0)
     ntr = link_tracks(people, max_jump=0.10 * W, memory=int(3.0 / sample_dt))
+    def voice_labels(prefix, tt):
+        if not prefix:
+            return None
+        lo, hi = (np.load(f"{prefix}_{k}.npz") for k in ("low", "high"))
+        l = np.interp(tt, lo["t"], lo["v"].astype(float), left=0, right=0) > 0.5
+        h = np.interp(tt, hi["t"], hi["v"].astype(float), left=0, right=0) > 0.5
+        return np.where(l & ~h, 1, np.where(h & ~l, 2, 0))
+
     def mask(path):
         m = np.load(path)
         return np.interp(t, m["t"], m["v"].astype(float), left=0, right=0) > 0.5
 
     scores = talk_scores(people, ntr, len(t), win=max(1, int(1.5 / sample_dt)),
                          spatial_baseline=a.spatial_baseline,
-                         baseline_mask=mask(a.baseline_mask) if a.baseline_mask else None)
+                         baseline_mask=mask(a.baseline_mask) if a.baseline_mask else None,
+                         mic_only=a.mic_only)
     speech = mask(a.speech_mask) if a.speech_mask else speech_activity(a.audio, t)
     if a.per_run:
-        subj = subjects_per_run(people, scores, speech, t, a.min_evidence, next_id=ntr, run_gap=a.run_gap)
+        subj = subjects_per_run(people, scores, speech, t, a.min_evidence, next_id=ntr, run_gap=a.run_gap,
+                                override_rate=a.override_rate, voice=voice_labels(a.voice_split, t),
+                                prior_mode=a.prior_mode,
+                                hints=json.load(open(a.seat_hints)) if a.seat_hints else None)
     else:
         subj = choose_subjects(people, scores, speech, t, confirm=max(1, int(a.confirm / sample_dt)),
                                group_after=int(a.group_after / sample_dt), min_single=a.min_single,
