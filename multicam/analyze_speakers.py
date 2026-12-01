@@ -25,7 +25,6 @@ import mediapipe as mp
 import numpy as np
 from mediapipe.tasks.python import BaseOptions, vision
 
-MAX_PERSONS = 6
 
 
 def frame_reader(path, fps, w, h, lut, start, dur):
@@ -114,11 +113,14 @@ def main():
     ap.add_argument("--det-every", type=int, default=2, help="run person detection every N samples")
     ap.add_argument("--det-width", type=int, default=960)
     ap.add_argument("--min-person-h", type=float, default=0.22, help="ignore persons shorter than this (frame fraction)")
+    ap.add_argument("--max-persons", type=int, default=6)
+    ap.add_argument("--no-face", action="store_true", help="skip FaceLandmarker (faces too small, e.g. audience)")
     ap.add_argument("--start", type=float, default=0)
     ap.add_argument("--duration", type=float, default=0)
     a = ap.parse_args()
 
     W, H = probe_size(a.video)
+    MAX_PERSONS = a.max_persons
     det = vision.ObjectDetector.create_from_options(vision.ObjectDetectorOptions(
         base_options=BaseOptions(model_asset_path=os.path.join(a.models, "efficientdet_lite2.tflite")),
         running_mode=vision.RunningMode.IMAGE, score_threshold=0.35, category_allowlist=["person"],
@@ -203,7 +205,9 @@ def main():
         fc = np.full((MAX_PERSONS, 3), np.nan)       # face cx, cy, face height (pixels)
         mo = np.full(MAX_PERSONS, np.nan)
         jw = np.full(MAX_PERSONS, np.nan)
-        for slot, (tid, box) in enumerate(sorted(persons.items())[:MAX_PERSONS]):
+        # biggest (closest) people first when there are more than MAX_PERSONS
+        ranked = sorted(persons.items(), key=lambda kv: -(kv[1][3] - kv[1][1]))[:MAX_PERSONS]
+        for slot, (tid, box) in enumerate(sorted(ranked)):
             bx[slot] = (tid, *box)
             lm = run_pose(frame, box)
             res = None
@@ -212,9 +216,11 @@ def main():
                 head = lm[[0, 2, 5, 7, 8], :2].mean(axis=0)
                 shoulders = np.hypot(*(lm[11, :2] - lm[12, :2]))
                 side = max(shoulders * 1.1, (box[3] - box[1]) * 0.18)
-                res = run_face(frame, head[0], head[1], side)
+                res = None if a.no_face else run_face(frame, head[0], head[1], side)
+                if res is None and a.no_face:
+                    fc[slot] = (head[0], head[1], 0.55 * shoulders)
             prev = heads.get(tid)
-            if res is None and prev is not None and t - prev[3] < 1.0:
+            if res is None and not a.no_face and prev is not None and t - prev[3] < 1.0:
                 res = run_face(frame, prev[0], prev[1] - 0.05 * prev[2], prev[2] * 2.6)
             if res is None:
                 continue

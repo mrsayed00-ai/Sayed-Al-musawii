@@ -341,7 +341,10 @@ def main():
     segs = [dict(start=float(t[s]), end=float(t[min(e, len(t) - 1)]),
                  subject=("group" if k == GROUP else "wide" if k == WIDE else f"person {k}"))
             for s, e, k in segments(subj, t)]
-    np.savez_compressed(a.output, t=ft, rects=rects, W=W, H=H)
+    present = np.array([len(ps) for ps in people])
+    best = np.nan_to_num(np.nanmax(np.where(np.isnan(scores), -1, scores), axis=0), nan=0.0) if ntr else np.zeros(len(t))
+    np.savez_compressed(a.output, t=ft, rects=rects, W=W, H=H, sample_t=t, subject=subj,
+                        best_score=np.maximum(best, 0), present=present, speech=speech)
     with open(a.output.rsplit(".", 1)[0] + "_segments.json", "w") as f:
         json.dump(dict(segments=segs, moves=len(moves)), f, indent=1)
     zoom = H / rects[:, 3]
