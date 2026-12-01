@@ -101,7 +101,7 @@ def link_tracks(people, max_jump, memory):
     return nxt
 
 
-def talk_scores(people, ntracks, n, win, spatial_baseline=False, cell=80):
+def talk_scores(people, ntracks, n, win, spatial_baseline=False, cell=80, baseline_mask=None):
     for ps in people:
         for p in ps:
             cues = []
@@ -114,11 +114,16 @@ def talk_scores(people, ntracks, n, win, spatial_baseline=False, cell=80):
         # a seat's usual cue level (e.g. someone resting a hand on the chin all along) is not talking
         from collections import defaultdict
         acc = defaultdict(list)
-        for ps in people:
+        for i, ps in enumerate(people):
+            if baseline_mask is not None and not baseline_mask[i]:
+                continue
             for p in ps:
                 if not np.isnan(p["cue"]):
                     acc[(int(p["hx"] // cell), int(p["hy"] // cell))].append(p["cue"])
-        base = {k: float(np.median(v)) if len(v) >= 20 else 0.0 for k, v in acc.items()}
+        # with a mask (times when this group should NOT be talking) use a high percentile:
+        # anything a seat does while others talk is its baseline
+        q = 90 if baseline_mask is not None else 50
+        base = {k: float(np.percentile(v, q)) if len(v) >= 20 else 0.0 for k, v in acc.items()}
         for ps in people:
             for p in ps:
                 if not np.isnan(p["cue"]):
@@ -160,7 +165,8 @@ def speech_activity(audio, t, hop=0.25):
 
 
 # --------------------------------------------------------------------------- who to show
-def choose_subjects(people, scores, speech, t, confirm, group_after, min_single, require_cue=False):
+def choose_subjects(people, scores, speech, t, confirm, group_after, min_single, require_cue=False,
+                    hold_in_speech=None):
     n = len(t)
     subj = np.full(n, WIDE)
     cur, cand, streak, quiet = WIDE, None, 0, 0
@@ -178,7 +184,8 @@ def choose_subjects(people, scores, speech, t, confirm, group_after, min_single,
                 best = None
         if best is None:
             quiet += 1
-            if quiet >= group_after and (len(present) > 1 or require_cue):
+            limit = group_after if (hold_in_speech is None or not speech[i]) else hold_in_speech
+            if quiet >= limit and (len(present) > 1 or require_cue):
                 cur = GROUP
         else:
             quiet = 0
@@ -201,6 +208,74 @@ def choose_subjects(people, scores, speech, t, confirm, group_after, min_single,
     for k, (a, b, s) in enumerate(segs):
         if s >= 0 and t[min(b, n - 1)] - t[a] < min_single and 0 < k < len(segs) - 1:
             subj[a:b] = GROUP
+    return subj
+
+
+def subjects_per_run(people, scores, speech, t, min_evidence, next_id, cell=120, reach=160, run_gap=6.0):
+    """One subject per continuous speech run: the seat with the most talking evidence over
+    the whole run (e.g. one audience question = one person), followed for all of it."""
+    from collections import defaultdict
+    n = len(t)
+    dt = float(t[1] - t[0]) if n > 1 else 0.25
+    subj = np.full(n, GROUP)
+    # pauses inside one question don't end it
+    speech = speech.copy()
+    on = np.flatnonzero(speech)
+    for p_, q_ in zip(on[:-1], on[1:]):
+        if 1 < q_ - p_ <= int(run_gap / dt):
+            speech[p_:q_] = True
+    run_list = []
+    i = 0
+    while i < n:
+        if not speech[i]:
+            i += 1
+            continue
+        r0 = i
+        while i < n and speech[i]:
+            i += 1
+        acc, pos = defaultdict(float), defaultdict(list)
+        for k in range(r0, i):
+            for p in people[k]:
+                sc = scores[p["tid"], k]
+                if np.isnan(sc):
+                    continue
+                key = (int(p["hx"] // cell), int(p["hy"] // cell))
+                acc[key] += sc * dt
+                pos[key].append((p["hx"], p["hy"]))
+        run_list.append((r0, i, acc, pos))
+    # prior: where talking evidence piles up over all runs (questions tend to come from the same seats)
+    total, allpos = defaultdict(float), defaultdict(list)
+    for _, _, acc, pos in run_list:
+        for k, v in acc.items():
+            total[k] += v
+            allpos[k] += pos[k]
+    prior = max(total, key=total.get) if total else None
+    for r0, r1, acc, pos in run_list:
+        if not acc:
+            continue
+        key = max(acc, key=acc.get)
+        if prior is not None and key != prior:
+            run_s = (r1 - r0) * dt
+            strong = acc[key] >= max(3.0, 3.0 * acc.get(prior, 0.0)) and acc[key] / max(run_s, 1e-6) >= 0.1
+            if not strong and total[prior] >= min_evidence:
+                key = prior
+        elif acc[key] < min_evidence and (prior is None or total[prior] < 3 * min_evidence):
+            continue
+        cx, cy = np.median(np.array(pos[key] or allpos[key]), axis=0)
+        sid = next_id
+        next_id += 1
+        for k in range(r0, r1):
+            near = [p for p in people[k] if np.hypot(p["hx"] - cx, p["hy"] - cy) < reach]
+            if near:
+                best = min(near, key=lambda p: np.hypot(p["hx"] - cx, p["hy"] - cy))
+                best["tid"] = sid
+                subj[k] = sid
+            elif k > r0 and subj[k - 1] == sid:
+                # keep framing the seat through detection gaps
+                people[k].append(dict(hx=cx, hy=cy, hs=np.median([p["hs"] for p in people[k]] or [30.0]),
+                                      box=(cx - 60, cy - 40, cx + 60, cy + 200), mouth=np.nan, hm=np.nan,
+                                      facing=0.0, tid=sid, cue=np.nan))
+                subj[k] = sid
     return subj
 
 
@@ -334,6 +409,13 @@ def main():
     ap.add_argument("--confirm", type=float, default=1.0, help="seconds a new speaker must lead to switch")
     ap.add_argument("--group-after", type=float, default=4.0, help="seconds of no clear speaker -> two-shot")
     ap.add_argument("--min-single", type=float, default=3.5, help="shorter single stretches become two-shot")
+    ap.add_argument("--per-run", action="store_true",
+                    help="one subject per continuous speech run (audience questions)")
+    ap.add_argument("--run-gap", type=float, default=6.0, help="per-run mode: pauses shorter than this join runs")
+    ap.add_argument("--min-evidence", type=float, default=1.0,
+                    help="per-run mode: talking evidence (score x seconds) needed to follow someone")
+    ap.add_argument("--hold-in-speech", type=float,
+                    help="while speech continues, keep the current speaker this long without a fresh cue")
     ap.add_argument("--reaction", type=float, default=0.3, help="operator reaction delay (s)")
     ap.add_argument("--move-min", type=float, default=1.0)
     ap.add_argument("--move-max", type=float, default=2.2)
@@ -350,6 +432,10 @@ def main():
                     help="never follow someone just because they are alone in frame (audience shots)")
     ap.add_argument("--spatial-baseline", action="store_true",
                     help="subtract each seat's usual cue level (audience: hands resting on chins)")
+    ap.add_argument("--baseline-mask", help=".npz (t, v): times when this camera's people should NOT be "
+                                            "talking; the per-seat baseline is measured there")
+    ap.add_argument("--speech-mask", help=".npz (t, v): when this camera's people may be talking "
+                                          "(replaces the audio level detector)")
     a = ap.parse_args()
 
     d = np.load(a.analysis)
@@ -358,12 +444,21 @@ def main():
     sample_dt = float(t[1] - t[0])
     fill_gaps(people, t, max_gap=2.0)
     ntr = link_tracks(people, max_jump=0.10 * W, memory=int(3.0 / sample_dt))
+    def mask(path):
+        m = np.load(path)
+        return np.interp(t, m["t"], m["v"].astype(float), left=0, right=0) > 0.5
+
     scores = talk_scores(people, ntr, len(t), win=max(1, int(1.5 / sample_dt)),
-                         spatial_baseline=a.spatial_baseline)
-    speech = speech_activity(a.audio, t)
-    subj = choose_subjects(people, scores, speech, t, confirm=max(1, int(a.confirm / sample_dt)),
-                           group_after=int(a.group_after / sample_dt), min_single=a.min_single,
-                           require_cue=a.require_cue)
+                         spatial_baseline=a.spatial_baseline,
+                         baseline_mask=mask(a.baseline_mask) if a.baseline_mask else None)
+    speech = mask(a.speech_mask) if a.speech_mask else speech_activity(a.audio, t)
+    if a.per_run:
+        subj = subjects_per_run(people, scores, speech, t, a.min_evidence, next_id=ntr, run_gap=a.run_gap)
+    else:
+        subj = choose_subjects(people, scores, speech, t, confirm=max(1, int(a.confirm / sample_dt)),
+                               group_after=int(a.group_after / sample_dt), min_single=a.min_single,
+                               require_cue=a.require_cue,
+                               hold_in_speech=int(a.hold_in_speech / sample_dt) if a.hold_in_speech else None)
     duration = float(t[-1] - t[0] + sample_dt)
     ft, rects, moves = build_path(people, subj, t, a.fps, duration, W, H, a)
     segs = [dict(start=float(t[s]), end=float(t[min(e, len(t) - 1)]),
