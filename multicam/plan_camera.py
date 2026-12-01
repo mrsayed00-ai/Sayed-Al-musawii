@@ -101,17 +101,34 @@ def link_tracks(people, max_jump, memory):
     return nxt
 
 
-def talk_scores(people, ntracks, n, win):
-    raw = np.full((ntracks, n), np.nan)
-    for i, ps in enumerate(people):
+def talk_scores(people, ntracks, n, win, spatial_baseline=False, cell=80):
+    for ps in people:
         for p in ps:
             cues = []
             if not np.isnan(p["mouth"]):
                 cues.append(np.clip((p["mouth"] - 0.015) / 0.035, 0, 1))
             if not np.isnan(p["hm"]):
                 cues.append(0.9 * np.clip((0.85 - p["hm"]) / 0.4, 0, 1))
-            if cues:
-                raw[p["tid"], i] = max(cues)
+            p["cue"] = max(cues) if cues else np.nan
+    if spatial_baseline:
+        # a seat's usual cue level (e.g. someone resting a hand on the chin all along) is not talking
+        from collections import defaultdict
+        acc = defaultdict(list)
+        for ps in people:
+            for p in ps:
+                if not np.isnan(p["cue"]):
+                    acc[(int(p["hx"] // cell), int(p["hy"] // cell))].append(p["cue"])
+        base = {k: float(np.median(v)) if len(v) >= 20 else 0.0 for k, v in acc.items()}
+        for ps in people:
+            for p in ps:
+                if not np.isnan(p["cue"]):
+                    b = base.get((int(p["hx"] // cell), int(p["hy"] // cell)), 0.0)
+                    p["cue"] = max(0.0, p["cue"] - b) / max(1e-6, 1.0 - b)
+    raw = np.full((ntracks, n), np.nan)
+    for i, ps in enumerate(people):
+        for p in ps:
+            if not np.isnan(p["cue"]):
+                raw[p["tid"], i] = p["cue"]
     # centred moving average that ignores gaps
     k = np.ones(win)
     val = np.nan_to_num(raw)
@@ -143,7 +160,7 @@ def speech_activity(audio, t, hop=0.25):
 
 
 # --------------------------------------------------------------------------- who to show
-def choose_subjects(people, scores, speech, t, confirm, group_after, min_single):
+def choose_subjects(people, scores, speech, t, confirm, group_after, min_single, require_cue=False):
     n = len(t)
     subj = np.full(n, WIDE)
     cur, cand, streak, quiet = WIDE, None, 0, 0
@@ -152,7 +169,7 @@ def choose_subjects(people, scores, speech, t, confirm, group_after, min_single)
         if not present:
             subj[i] = cur = WIDE
             continue
-        if len(present) == 1:
+        if len(present) == 1 and not require_cue:
             best, best_s = present[0], 1.0
         else:
             sc = {tid: scores[tid, i] for tid in present if not np.isnan(scores[tid, i])}
@@ -161,7 +178,7 @@ def choose_subjects(people, scores, speech, t, confirm, group_after, min_single)
                 best = None
         if best is None:
             quiet += 1
-            if quiet >= group_after and len(present) > 1:
+            if quiet >= group_after and (len(present) > 1 or require_cue):
                 cur = GROUP
         else:
             quiet = 0
@@ -231,6 +248,7 @@ def smootherstep(u):
 
 
 def build_path(people, subj, t, fps_out, duration, W, H, a):
+    full = np.array([W / 2, H / 2, H])
     """Holds + eased moves, sampled at fps_out."""
     n = len(t)
     targets = np.zeros((n, 3))
@@ -240,10 +258,12 @@ def build_path(people, subj, t, fps_out, duration, W, H, a):
         if s >= 0:
             p = next((p for p in ps if p["tid"] == s), None)
             targets[i] = framing_single(p, W, H, a.k_single, a.zmax) if p else framing_group(ps, W, H, a.zmax_group)
+        elif a.idle == "full":
+            targets[i] = full
         elif s == GROUP:
             targets[i] = framing_group(ps, W, H, a.zmax_group)
         else:
-            targets[i] = framing_group(ps, W, H, a.zmax_group) if ps else np.array([W / 2, H / 2, H])
+            targets[i] = framing_group(ps, W, H, a.zmax_group) if ps else full
         targets[i] = clamp(targets[i], W, H)
 
     # moves: (start_time, duration, from, to)
@@ -324,6 +344,12 @@ def main():
     ap.add_argument("--dead-y", type=float, default=0.08)
     ap.add_argument("--dead-z", type=float, default=0.15)
     ap.add_argument("--reframe-dur", type=float, default=1.8)
+    ap.add_argument("--idle", choices=["group", "full"], default="group",
+                    help="framing when nobody is singled out: two-shot of everyone, or the full frame")
+    ap.add_argument("--require-cue", action="store_true",
+                    help="never follow someone just because they are alone in frame (audience shots)")
+    ap.add_argument("--spatial-baseline", action="store_true",
+                    help="subtract each seat's usual cue level (audience: hands resting on chins)")
     a = ap.parse_args()
 
     d = np.load(a.analysis)
@@ -332,10 +358,12 @@ def main():
     sample_dt = float(t[1] - t[0])
     fill_gaps(people, t, max_gap=2.0)
     ntr = link_tracks(people, max_jump=0.10 * W, memory=int(3.0 / sample_dt))
-    scores = talk_scores(people, ntr, len(t), win=max(1, int(1.5 / sample_dt)))
+    scores = talk_scores(people, ntr, len(t), win=max(1, int(1.5 / sample_dt)),
+                         spatial_baseline=a.spatial_baseline)
     speech = speech_activity(a.audio, t)
     subj = choose_subjects(people, scores, speech, t, confirm=max(1, int(a.confirm / sample_dt)),
-                           group_after=int(a.group_after / sample_dt), min_single=a.min_single)
+                           group_after=int(a.group_after / sample_dt), min_single=a.min_single,
+                           require_cue=a.require_cue)
     duration = float(t[-1] - t[0] + sample_dt)
     ft, rects, moves = build_path(people, subj, t, a.fps, duration, W, H, a)
     segs = [dict(start=float(t[s]), end=float(t[min(e, len(t) - 1)]),
